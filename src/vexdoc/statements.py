@@ -18,7 +18,7 @@ STAGES = ("draft", "reviewed", "approved", "published", "superseded")
 PURL_TYPES = frozenset({"pypi", "npm", "deb", "oci", "maven", "golang", "generic"})
 
 _TS = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
-_CVE = re.compile(r"[Cc][Vv][Ee]-\d{4}-\d{4,7}\Z")
+_CVE = re.compile(r"CVE-\d{4}-\d{4,7}\Z")
 _PURL_TYPE = re.compile(r"[a-z][a-z0-9.+-]{0,31}\Z")
 _QUAL_KEY = re.compile(r"[a-z][a-z0-9._-]{0,31}\Z")
 _SEGMENT = re.compile(r"[A-Za-z0-9._~%+-]{1,128}\Z")
@@ -48,11 +48,12 @@ def parse_timestamp(text):
     hour = int(text[11:13])
     minute = int(text[14:16])
     second = int(text[17:19])
-    if not 1970 <= year <= 2100:
+    if not 2020 <= year <= 2100:
         raise ValueError("timestamp year out of range")
-    moment = datetime.datetime(year, month, 1, hour, minute, second) + datetime.timedelta(
-        days=day - 1
-    )
+    try:
+        moment = datetime.datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        raise ValueError("timestamp must name a real calendar date")
     return calendar.timegm(moment.timetuple())
 
 
@@ -62,9 +63,7 @@ def parse_purl(text):
     if not raw.startswith("pkg:"):
         raise ValueError("purl must start with pkg:")
     body = raw[4:]
-    body, hash_sep, subpath = body.partition("#")
-    if hash_sep and not subpath:
-        raise ValueError("purl subpath must not be empty")
+    body = body.partition("#")[0]  # the fragment is ignored entirely
     body, _, qualifier_text = body.partition("?")
     if not body:
         raise ValueError("purl is missing a type")
@@ -75,17 +74,19 @@ def parse_purl(text):
     else:
         path, version = body, None
     segments = path.split("/")
+    if len(segments) < 2:
+        raise ValueError("purl is missing a name")
     type_ = segments[0]
     name = segments[-1]
-    namespace = "/".join(segments[1:-1])
-    type_ = type_.lower()
+    namespace_parts = segments[1:-1]
+    namespace = "/".join(namespace_parts)
     if not _PURL_TYPE.match(type_):
         raise ValueError("purl type must be lowercase")
     if type_ not in PURL_TYPES:
         raise ValueError("unknown purl type: %s" % type_)
     if not name or not _SEGMENT.match(name):
         raise ValueError("purl is missing a name")
-    for part in namespace.split("/") if namespace else ():
+    for part in namespace_parts:
         if not _SEGMENT.match(part):
             raise ValueError("bad purl namespace segment")
     qualifiers = {}
@@ -98,6 +99,8 @@ def parse_purl(text):
                 raise ValueError("malformed purl qualifier")
             if not _QUAL_KEY.match(key):
                 raise ValueError("purl qualifier keys are lowercase")
+            if key in qualifiers:
+                raise ValueError("duplicate purl qualifier: %s" % key)
             qualifiers[key] = value
     return {
         "type": type_,
@@ -134,7 +137,7 @@ def product_matches(pattern, product):
         have["name"],
     ):
         return False
-    if want["version"] is not None and want["version"] != have["version"]:
+    if want["version"] is not None and want["version"] != "*" and want["version"] != have["version"]:
         return False
     for key, value in want["qualifiers"].items():
         if have["qualifiers"].get(key) != value:
@@ -155,7 +158,7 @@ def validate_statement(statement):
     timestamp = parse_timestamp(statement.get("timestamp"))
     product = normalize_product(statement.get("product"))
     justification = statement.get("justification")
-    if status == "not_affected" and justification is not None:
+    if status == "not_affected":
         if not isinstance(justification, str) or not justification.strip():
             raise ValueError("not_affected statements need a justification")
         if len(justification) > MAX_JUSTIFICATION:
@@ -179,14 +182,17 @@ def resolve_status(statements, vuln, product):
     candidates = [
         item
         for item in statements
-        if item["vuln"] == vuln and normalize_product(item["product"]) == target
+        if item["vuln"] == vuln and product_matches(item["product"], target)
     ]
     if not candidates:
         return None
     ordered = sorted(candidates, key=lambda item: item["timestamp"])
-    latest = ordered[0]
-    tied = sorted({item["status"] for item in ordered})
-    return {"status": latest["status"], "timestamp": latest["timestamp"]}
+    latest = ordered[-1]
+    newest = latest["timestamp"]
+    tied = {item["status"] for item in ordered if item["timestamp"] == newest}
+    if len(tied) > 1:
+        raise ValueError("ambiguous status: two statements share the newest timestamp")
+    return {"status": latest["status"], "timestamp": newest}
 
 
 def open_document(document):
@@ -223,9 +229,7 @@ def advance_document(session, stage, payload=None):
     current = session["stage"]
     current_index = STAGES.index(current)
     target_index = STAGES.index(stage)
-    if target_index <= current_index:
-        raise ValueError("document stages only move forward")
-    if target_index < current_index + 1:
+    if target_index != current_index + 1:
         raise ValueError("document stages advance one step at a time")
     state = copy.deepcopy(session)
     if stage == "reviewed":
